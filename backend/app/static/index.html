@@ -29,6 +29,15 @@
         <select id="store-select" class="store-select">
           <option value="">Laden…</option>
         </select>
+        <button
+          type="button"
+          class="btn-icon store-favourite"
+          id="btn-favourite-store"
+          title="Favoriete winkel"
+          aria-label="Favoriete winkel"
+          aria-pressed="false"
+          disabled
+        ><span aria-hidden="true">★</span></button>
       </div>
 
       <div class="refresh-info" id="refresh-info">
@@ -75,7 +84,7 @@
       <button class="chip chip-25"  data-discount="25" id="chip-25">≥ 25%</button>
       <button class="chip chip-40"  data-discount="40" id="chip-40">≥ 40%</button>
       <button class="chip chip-70"  data-discount="70" id="chip-70">≥ 70%</button>
-      <button class="chip chip-fav" id="chip-fav" aria-pressed="false">★ Favorieten</button>
+      <button class="chip chip-fav" id="chip-fav" aria-pressed="false">★ Favoriete producten</button>
     </div>
 
     <div class="category-wrap">
@@ -98,6 +107,24 @@
 
   <!-- ═══════════════════════════════════ MAIN ═════════════════════════════ -->
   <main class="main-content" id="main-content">
+    <section
+      id="store-status"
+      class="store-status"
+      aria-label="Winkelupdates"
+      aria-live="polite"
+      aria-atomic="true"
+      hidden
+    ></section>
+
+    <div class="deal-activity">
+      <label for="activity-select">Wijzigingen vandaag</label>
+      <select id="activity-select" class="category-select">
+        <option value="">Alle deals</option>
+        <option value="new">Nieuw vandaag</option>
+        <option value="increased">Korting gestegen</option>
+      </select>
+    </div>
+
     <div class="state-message" id="state-message">
       <div class="spinner" aria-label="Laden"></div>
       <p>Deals laden…</p>

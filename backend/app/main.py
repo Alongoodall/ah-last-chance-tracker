@@ -70,8 +70,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             minutes=settings.collection_interval_minutes,
             id="collect_bargains",
             name="Collect AH bargains",
-            max_instances=1,           # Never overlap runs
-            misfire_grace_time=60,     # Allow up to 60 s late start
+            max_instances=1,
+            coalesce=True,
+            # On wake, take one current sample for the most recent missed poll.
+            misfire_grace_time=settings.collection_interval_minutes * 60,
         )
         scheduler.start()
         logger.info(

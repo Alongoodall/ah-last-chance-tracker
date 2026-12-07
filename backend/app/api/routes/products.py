@@ -42,14 +42,14 @@ async def get_product_history(
         default=100,
         ge=1,
         le=500,
-        description="Maximum number of history entries to return.",
+        description="Maximum number of most recent history entries to return.",
     ),
     db: AsyncSession = Depends(get_db),
 ) -> ProductHistoryResponse:
     """Return the price/discount history for a product at a specific store.
 
-    History is ordered oldest-to-newest so it can be plotted directly as a
-    time series.
+    The most recent observations are returned oldest-to-newest so they can
+    be plotted directly as a time series.
 
     This endpoint answers: "how did this product's discount evolve today?"
     """
@@ -67,10 +67,10 @@ async def get_product_history(
             BargainItem.product_id == product_id,
             Snapshot.store_id == store_id,
         )
-        .order_by(Snapshot.fetched_at.asc())
+        .order_by(Snapshot.fetched_at.desc(), Snapshot.id.desc())
         .limit(limit)
     )
-    rows = result.all()
+    rows = list(reversed(result.all()))
 
     if not rows:
         raise HTTPException(

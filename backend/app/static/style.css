@@ -113,9 +113,20 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 
 /* ─── Store select ───────────────────────────────────────────────────────────── */
+.store-selector-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.store-select {
+  min-width: 0;
+  max-width: 320px;
+}
 .store-select,
 .category-select {
   appearance: none;
@@ -193,6 +204,24 @@ body {
   background: var(--card-hover);
   border-color: var(--border-hover);
   color: var(--text-primary);
+}
+.btn-icon:focus-visible,
+.chip:focus-visible,
+.stock-toggle input:focus-visible {
+  outline: 2px solid var(--ah-blue-light);
+  outline-offset: 3px;
+}
+.btn-icon:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.store-favourite {
+  font-size: 19px;
+}
+.store-favourite[aria-pressed="true"] {
+  background: rgba(245,196,0,0.15);
+  border-color: rgba(245,196,0,0.5);
+  color: #f5c400;
 }
 .btn-icon.spinning svg {
   animation: spin 0.8s linear infinite;
@@ -369,6 +398,52 @@ body.panel-open .main-content {
   margin-right: var(--panel-w);
 }
 
+/* Per-store freshness and collection failures, populated by the dashboard. */
+.store-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 18px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.store-status[hidden],
+.store-status-mobile { display: none; }
+
+@media (max-width: 760px) {
+  .store-status-mobile:not([hidden]) { display: flex; }
+}
+.store-status-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.store-status-item strong { font-weight: 500; }
+.store-status-error { color: #fbbf24; }
+
+.deal-activity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 14px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.deal-activity .category-select { width: auto; min-width: 0; }
+.card-activity {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* ─── Card grid ──────────────────────────────────────────────────────────────── */
 .card-grid {
   display: grid;
@@ -387,7 +462,6 @@ body.panel-open .main-content {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: cardIn 0.25s ease both;
 }
 
 .card:hover {
@@ -520,6 +594,14 @@ body.panel-open .main-content {
   color: var(--text-secondary);
 }
 
+.card-store {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 .card-prices {
   display: flex;
   align-items: baseline;
@@ -571,12 +653,6 @@ body.panel-open .main-content {
   gap: 4px;
   margin-top: -2px;
 }
-
-@keyframes cardIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
 
 /* ─── State messages ─────────────────────────────────────────────────────────── */
 .state-message {
@@ -740,7 +816,7 @@ body.panel-open .main-content {
 
 /* ─── Responsive ─────────────────────────────────────────────────────────────── */
 @media (max-width: 760px) {
-  :root { --panel-w: 100vw; }
+  :root { --panel-w: 100vw; --filter-h: 140px; }
   body.panel-open .main-content { margin-right: 0; }
   .history-panel {
     top: auto;
@@ -755,10 +831,25 @@ body.panel-open .main-content {
   .history-panel.open { transform: translateY(0); }
   .refresh-info { display: none; }
   .logo-text { display: none; }
+  .topbar { gap: 10px; padding: 0 12px; }
+  .topbar-controls { flex: 1; gap: 8px; }
+  .store-selector-wrap { flex: 1; }
+  .store-select { width: 100%; max-width: none; }
+  .filter-bar {
+    flex-wrap: wrap;
+    align-content: center;
+    gap: 8px;
+    padding: 10px 12px;
+    overflow: visible;
+  }
+  .search-wrap { flex: 1 0 100%; min-width: 0; max-width: none; }
+  .discount-chips { flex: 1 0 100%; flex-wrap: wrap; }
+  .category-wrap { flex: 1; min-width: 0; }
+  .category-select { width: 100%; min-width: 0; max-width: 200px; }
 }
 
 @media (max-width: 480px) {
-  .filter-bar { gap: 8px; padding: 0 12px; }
+  :root { --filter-h: 174px; }
   .main-content { padding: 16px 12px 40px; }
   .card-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
 }

@@ -15,8 +15,8 @@ and CSS with Chart.js; there is no Node.js dependency or frontend build step.
 
 ![Dashboard with store selection, discount filters and bargain cards](docs/dashboard.jpg)
 
-Dashboard shown with existing locally stored snapshots. Images populate after a
-successful product-image lookup; this capture shows the fallback cards.
+The comparison above shows current dairy deals at Cruquiusweg and separates the
+older observations from Eerste Oosterparkstraat in the result count.
 
 ## Prerequisites
 
@@ -78,6 +78,38 @@ scheduled run happens after `COLLECTION_INTERVAL_MINUTES`, so the one-shot comma
 above seeds the dashboard immediately. Restart the server after changing settings.
 Use one server worker, and stop the server before running a manual collection
 against the same SQLite database.
+
+For coverage across the shopping day, keep the tracker running on a machine that
+stays awake. When a running tracker resumes after sleep, it takes one current
+sample for the most recent missed interval. It cannot observe changes while the
+machine is asleep.
+
+## What changed today
+
+Use **Wijzigingen vandaag** to show newly observed deals or offers whose discount
+increased. Both filters work with the category and favourite-store views. Card
+times show when the tracker observed the change, in Amsterdam time.
+
+The first successful sample of the day sets the baseline. A newly seen offer
+requires an earlier nearby sample where the offer was absent or the expiry date
+was known to be different. The discount comparison follows the same observed
+offer across nearby samples. A collection gap, a disappearance or a later
+discount drop can clear an increase from the current view.
+
+## Comparing stores
+
+Select a store from the dashboard's shop picker. Use the star next to the picker
+to save that store, then choose **Favoriete winkels** to see deals from your
+saved stores together. The category and search filters apply to the whole view.
+Each card identifies its store and opens price history for that store. Store
+and product favourites are separate and saved in the current browser.
+
+The dashboard shows when AH deals were last collected for each store. Data
+older than two collection intervals is marked as stale. Stores with existing
+history that are no longer configured for collection are marked **Niet gevolgd**.
+Stale and historical deals are still visible below fresh ones in the combined
+view, with a stale label on each card. A failed refresh can still show the last
+loaded deals with an error message.
 
 ## Adding stores
 
@@ -260,10 +292,9 @@ and the dashboard assets live in `backend/app/static/`.
 
 Product images are resolved in batches through AH's REST product-search endpoint
 using returned `images[].url` values, then cached in the product database for
-reuse across stores and later polls. `webshop_id` is retained when available;
-image URLs are not guessed from that ID. Image lookup is best effort, so missing
-images or a failed lookup do not prevent bargain collection. The GraphQL client
-falls back to its original query if AH specifically rejects the `webshopId` field.
+reuse across stores and later polls. The app uses the bargain product ID for the
+lookup and retains the returned `webshop_id` when available. Image lookup is best
+effort, so missing images or a failed lookup do not prevent bargain collection.
 
 | Endpoint | Purpose |
 |---|---|
@@ -273,7 +304,7 @@ falls back to its original query if AH specifically rejects the `webshopId` fiel
 | `GET /api/stores` | Collected stores with snapshot counts. |
 | `GET /api/stores/{store_id}` | Store metadata. |
 | `GET /api/stores/{store_id}/snapshots` | Snapshot history, newest first; `limit` defaults to 50, is capped at 200, and `offset` supports pagination. |
-| `GET /api/stores/{store_id}/bargains` | Latest bargains; supports `snapshot_id`, `min_discount`, `category` and `in_stock` (default `true`). |
+| `GET /api/stores/{store_id}/bargains` | Latest bargains. Supports `snapshot_id`, `min_discount`, `category` and `in_stock` (default `true`). Opt in to today's observations with `include_today_changes=true`. `X-Today-Comparable` indicates whether a nearby same-day sample was available. |
 | `GET /api/products/{product_id}` | Product metadata, including available image and webshop ID. |
 | `GET /api/products/{product_id}/history?store_id={store_id}` | Store-specific price history, oldest first; `store_id` is required and `limit` defaults to 100, maximum 500. |
 | `GET /api/events` | SSE stream with `snapshot_ready` events and a keepalive every 30 seconds. |
@@ -309,8 +340,6 @@ Keep credentials out of code, fixtures and test output.
   response formats can change without notice.
 - AH's GraphQL `Product` type does not expose an `images` field. Product images
   use a separate REST lookup; cards retain a fallback when an image is missing.
-  Live verification on 12 October 2026 was blocked by HTTP 503 responses from AH's
-  GraphQL and REST APIs, so live image population could not be confirmed that day.
 - SQLite supports a single writer. Run one application worker and avoid separate
   collectors writing to the same database at the same time.
 - Discounts and stock reflect the most recent successful poll, so a deal may
@@ -318,6 +347,6 @@ Keep credentials out of code, fixtures and test output.
   snapshot visible while it remains within the retention period.
 - Store lookup by ID is unreliable; use postal-code mappings or display-name
   overrides when necessary.
-- Favourites are local to each browser and do not configure notifications.
+- Favourites are local to each browser and do not configure store collection or notifications.
 - The dashboard and API have no application login. Access control for a hosted
   deployment must be provided by the surrounding network or proxy.

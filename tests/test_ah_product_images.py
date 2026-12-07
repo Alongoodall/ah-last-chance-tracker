@@ -7,11 +7,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from app.ah import AHAPIError, AHAuthenticationError, AHGraphQLError
-from app.ah.client import (
-    _BARGAIN_ITEMS_QUERY,
-    _BARGAIN_ITEMS_QUERY_WITHOUT_WEBSHOP_ID,
-    AHClient,
-)
+from app.ah.client import _BARGAIN_ITEMS_QUERY, AHClient
 from app.ah.models import AHBargainItem, AHBargainProduct
 
 
@@ -292,25 +288,18 @@ async def test_image_lookup_cancellation_propagates() -> None:
             await client.enrich_product_images([bargain(123)])
 
 
-@pytest.mark.parametrize("error", [
-    AHAPIError('Cannot query field "webshopId" on type "Product".', status_code=400),
-    AHGraphQLError('FieldUndefined: Field "webshopId" is not defined'),
+@pytest.mark.parametrize(("method", "expected"), [
+    ("get_bargains", []),
+    ("get_bargains_raw", {"bargainItems": []}),
 ])
-async def test_webshop_field_fallback_preserves_bargains_and_is_remembered(error) -> None:
+async def test_bargains_use_one_graphql_request_for_both_entry_points(method, expected) -> None:
     client = AHClient()
     with patch.object(client, "_graphql", new_callable=AsyncMock) as graphql:
-        graphql.side_effect = [error, {"bargainItems": []}, {"bargainItems": []}]
-        assert await client.get_bargains(2301) == []
-        assert await client.get_bargains_raw(2302) == {"bargainItems": []}
-
-    calls = graphql.await_args_list
-    assert len(calls) == 3
-    assert "webshopId" in calls[0].args[0]
-    assert all("webshopId" not in call.args[0] for call in calls[1:])
-    assert calls[0].args[1] == {"storeId": "2301"}
-    assert calls[2].args[1] == {"storeId": "2302"}
-    assert all(call.kwargs == {"require_auth": True} for call in calls)
-    assert all("images" not in call.args[0] for call in calls)
+        graphql.return_value = {"bargainItems": []}
+        assert await getattr(client, method)(2301) == expected
+        graphql.assert_awaited_once_with(
+            _BARGAIN_ITEMS_QUERY, {"storeId": "2301"}, require_auth=True,
+        )
 
 
 @pytest.mark.parametrize("error", [
@@ -319,7 +308,7 @@ async def test_webshop_field_fallback_preserves_bargains_and_is_remembered(error
     AHGraphQLError('Cannot query field "unrelated" on type "Product".'),
     AHAuthenticationError("Not authenticated"),
 ])
-async def test_unrelated_query_failures_are_rethrown_without_fallback(error) -> None:
+async def test_bargain_query_failures_reach_the_caller(error) -> None:
     client = AHClient()
     with patch.object(client, "_graphql", new_callable=AsyncMock) as graphql:
         graphql.side_effect = error
@@ -329,6 +318,6 @@ async def test_unrelated_query_failures_are_rethrown_without_fallback(error) -> 
         graphql.assert_awaited_once()
 
 
-def test_bargain_query_variants_never_request_unsupported_images_field() -> None:
+def test_bargain_query_omits_unsupported_product_image_fields() -> None:
     assert "images" not in _BARGAIN_ITEMS_QUERY
-    assert "images" not in _BARGAIN_ITEMS_QUERY_WITHOUT_WEBSHOP_ID
+    assert "webshopId" not in _BARGAIN_ITEMS_QUERY

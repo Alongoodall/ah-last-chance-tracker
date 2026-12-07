@@ -77,7 +77,6 @@ query BargainItems($storeId: String!) {
       title
       brand
       salesUnitSize
-      webshopId
     }
     categoryTitle
     markdown {
@@ -93,12 +92,7 @@ query BargainItems($storeId: String!) {
   }
 }"""
 
-# Some AH API versions omit webshopId on Product. Keep bargain collection
-# working on those versions; the existing id can be used for REST lookups.
-_BARGAIN_ITEMS_QUERY_WITHOUT_WEBSHOP_ID = _BARGAIN_ITEMS_QUERY.replace(
-    "      webshopId\n", "",
-)
-
+# AH serves image URLs and webshop IDs from the REST product cards.
 _PRODUCT_CARDS_PATH = "/mobile-services/product/search/v2/products"
 _IMAGE_BATCH_SIZE = 50
 
@@ -154,7 +148,6 @@ class AHClient:
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._http: httpx.AsyncClient | None = None
-        self._supports_webshop_id = True
         self._image_cache: dict[int, list[AHProductImage]] = {}
         self._resolved_webshop_ids: set[int] = set()
 
@@ -510,7 +503,7 @@ class AHClient:
             has no discounted items (e.g. outside opening hours or all
             items sold out).
         """
-        raw = await self._get_bargains_data(store_id)
+        raw = await self.get_bargains_raw(store_id)
 
         result = BargainItemsResult.model_validate(raw)
         bargains = result.bargain_items
@@ -531,31 +524,9 @@ class AHClient:
         Same request as :meth:`get_bargains` but returns the unprocessed
         GraphQL ``data`` dict.
         """
-        return await self._get_bargains_data(store_id)
-
-    async def _get_bargains_data(self, store_id: int) -> dict[str, Any]:
-        query = (
-            _BARGAIN_ITEMS_QUERY if self._supports_webshop_id
-            else _BARGAIN_ITEMS_QUERY_WITHOUT_WEBSHOP_ID
+        return await self._graphql(
+            _BARGAIN_ITEMS_QUERY, {"storeId": str(store_id)}, require_auth=True,
         )
-        try:
-            return await self._graphql(query, {"storeId": str(store_id)}, require_auth=True)
-        except AHAPIError as exc:
-            message = str(exc)
-            unsupported_field = (
-                isinstance(exc, AHGraphQLError) or exc.status_code == 400
-            ) and "webshopId" in message and any(
-                marker in message
-                for marker in ("Cannot query field", "FieldUndefined", "not defined")
-            )
-            if not self._supports_webshop_id or not unsupported_field:
-                raise
-            self._supports_webshop_id = False
-            logger.info("ah_webshop_id_query_unavailable")
-            return await self._graphql(
-                _BARGAIN_ITEMS_QUERY_WITHOUT_WEBSHOP_ID,
-                {"storeId": str(store_id)}, require_auth=True,
-            )
 
     async def enrich_product_images(self, bargains: list[AHBargainItem]) -> None:
         """Resolve actual DAM URLs through the batch product-card REST API.

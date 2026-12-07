@@ -14,14 +14,21 @@ Design choices:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
-from pydantic import BaseModel, ConfigDict, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Restore SQLite's naive UTC timestamps and normalize aware timestamps."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _cents_to_euros(cents: int | None) -> float | None:
@@ -91,6 +98,19 @@ class ProductResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class DiscountIncreaseToday(BaseModel):
+    """The latest increase observed in a continuous offer episode today."""
+
+    from_percentage: float
+    to_percentage: float
+    observed_at: datetime
+
+    @field_validator("observed_at")
+    @classmethod
+    def _timestamp_in_utc(cls, value: datetime) -> datetime:
+        return _as_utc(value)
+
+
 class BargainItemResponse(BaseModel):
     """A single bargain deal at a specific point in time.
 
@@ -115,26 +135,22 @@ class BargainItemResponse(BaseModel):
     # Product metadata is joined in by the route handler
     product: ProductResponse | None = None
 
+    # Included only when the caller opts into today's observed changes.
+    first_seen_today_at: datetime | None = None
+    discount_increase_today: DiscountIncreaseToday | None = None
+
     @model_validator(mode="before")
     @classmethod
     def _convert_prices(cls, data: object) -> object:
         """Convert price_now_cents / price_was_cents → price_now / price_was.
 
-        Works both when ``data`` is a dict (e.g. from tests) and when it is an
-        ORM object (``from_attributes=True``).
+        ORM rows use from_orm_item for conversion.
         """
         if isinstance(data, dict):
             if "price_now" not in data:
                 data["price_now"] = _cents_to_euros(data.get("price_now_cents"))
             if "price_was" not in data:
                 data["price_was"] = _cents_to_euros(data.get("price_was_cents"))
-        else:
-            # ORM object — read attributes directly
-            object.__setattr__(
-                data,
-                "__price_now__",
-                _cents_to_euros(getattr(data, "price_now_cents", None)),
-            ) if False else None  # (we handle this differently below)
         return data
 
     @classmethod
@@ -142,9 +158,9 @@ class BargainItemResponse(BaseModel):
         cls,
         item: object,
         product: object | None = None,
-    ) -> "BargainItemResponse":
+    ) -> BargainItemResponse:
         """Build from an ORM BargainItem, converting prices and joining product."""
-        from app.db.models import BargainItem, Product  # avoid circular import
+        from app.db.models import BargainItem
 
         assert isinstance(item, BargainItem)
         return cls(
@@ -175,6 +191,11 @@ class ProductHistoryEntry(BaseModel):
     price_was: float | None
     markdown_percentage: float | None
     stock: int
+
+    @field_validator("fetched_at")
+    @classmethod
+    def _timestamp_in_utc(cls, value: datetime) -> datetime:
+        return _as_utc(value)
 
 
 class ProductHistoryResponse(BaseModel):

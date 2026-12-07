@@ -14,17 +14,23 @@
 
 const state = {
   stores: [],
-  selectedStoreId: null,
-  bargains: [],         // raw from API (latest snapshot)
-  filtered: [],         // after client-side filters
+  storesError: false,
+  view: null,
+  results: new Map(),
+  pending: new Map(),
+  errors: new Set(),
+  bargains: [],
+  filtered: [],
   search: '',
   minDiscount: 0,
   category: '',         // '' = all
+  activity: '',
+  activityDay: null,
   inStockOnly: true,
   favoritesOnly: false,
-  lastFetchedAt: null,
   loading: false,
   historyChart: null,
+  historyRequest: 0,
   autoRefreshMs: 5 * 60 * 1000,   // 5 minutes (fallback when SSE is down)
   autoRefreshTimer: null,
   sseSource: null,            // active EventSource, or null
@@ -33,21 +39,35 @@ const state = {
 
 // ═══════════════════════════════════ FAVOURITES ══════════════════════════════
 
-const FAV_KEY = 'ah_tracker_favourites';
+const FAVOURITE_STORES = 'favourite-stores';
+const VIEW_KEY = 'ah_tracker_store_view';
 
-const favourites = {
-  _ids: new Set(JSON.parse(localStorage.getItem(FAV_KEY) || '[]')),
+function readPreference(key) {
+  try { return JSON.parse(localStorage.getItem(key)); }
+  catch { return null; }
+}
 
-  has(productId) { return this._ids.has(productId); },
+function writePreference(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); }
+  catch { /* The preference still works until the page closes. */ }
+}
 
-  toggle(productId) {
-    if (this._ids.has(productId)) { this._ids.delete(productId); }
-    else { this._ids.add(productId); }
-    localStorage.setItem(FAV_KEY, JSON.stringify([...this._ids]));
-  },
+function savedFavourites(key) {
+  const saved = readPreference(key);
+  const ids = new Set(Array.isArray(saved) ? saved.filter(Number.isSafeInteger) : []);
+  return {
+    has: id => ids.has(id),
+    toggle(id) {
+      if (ids.has(id)) ids.delete(id);
+      else ids.add(id);
+      writePreference(key, [...ids]);
+    },
+    count: () => ids.size,
+  };
+}
 
-  count() { return this._ids.size; },
-};
+const favourites = savedFavourites('ah_tracker_favourites');
+const favouriteStores = savedFavourites('ah_tracker_favourite_stores');
 
 // ═══════════════════════════════════ API ═════════════════════════════════════
 
@@ -58,11 +78,19 @@ const API = {
     return r.json();
   },
 
-  async getBargains(storeId, opts = {}) {
-    const p = new URLSearchParams({ in_stock: opts.inStock ?? true });
-    const r = await fetch(`/api/stores/${storeId}/bargains?${p}`);
+  async getBargains(storeId) {
+    const r = await fetch(
+      `/api/stores/${storeId}/bargains?in_stock=false&include_today_changes=true`,
+      { cache: 'no-store' },
+    );
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
+    return {
+      bargains: await r.json(),
+      fetchedAt: Date.parse(r.headers.get('X-Snapshot-Fetched-At')) || null,
+      interval: Number(r.headers.get('X-Collection-Interval-Minutes')) || 10,
+      tracked: r.headers.get('X-Store-Tracked') !== '0',
+      todayComparable: r.headers.get('X-Today-Comparable') === '1',
+    };
   },
 
   async getHistory(productId, storeId) {
@@ -104,10 +132,27 @@ function stockLabel(n) {
 }
 
 function timeAgo(date) {
-  const secs = Math.floor((Date.now() - date) / 1000);
-  if (secs < 60) return `${secs}s geleden`;
+  const secs = Math.max(0, Math.floor((Date.now() - date) / 1000));
+  if (secs < 60) return 'minder dan 1 min geleden';
   if (secs < 3600) return `${Math.floor(secs / 60)}m geleden`;
-  return `${Math.floor(secs / 3600)}u geleden`;
+  if (secs < 86_400) return `${Math.floor(secs / 3600)}u geleden`;
+  return `${Math.floor(secs / 86_400)}d geleden`;
+}
+
+const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => HTML_ENTITIES[char]);
+}
+
+function storeName(store) {
+  const name = store.name?.trim();
+  return name ? [name, store.city].filter(Boolean).join(' — ') : `Winkel #${store.id}`;
+}
+
+function visibleStores() {
+  return state.view === FAVOURITE_STORES
+    ? state.stores.filter(store => favouriteStores.has(store.id))
+    : state.stores.filter(store => store.id === state.view);
 }
 
 function formatDateTime(isoStr) {
@@ -120,6 +165,17 @@ function formatDateTimeFull(isoStr) {
   return d.toLocaleString('nl-NL', {
     day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
   });
+}
+
+const storeDate = new Intl.DateTimeFormat('nl-NL', { timeZone: 'Europe/Amsterdam' });
+const storeTime = new Intl.DateTimeFormat('nl-NL', {
+  timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit',
+});
+const changePercentage = new Intl.NumberFormat('nl-NL', { maximumFractionDigits: 2 });
+
+function isToday(value) {
+  const timestamp = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(timestamp) && storeDate.format(timestamp) === state.activityDay;
 }
 
 // ═══════════════════════════════════ FILTER ══════════════════════════════════
@@ -145,12 +201,17 @@ function applyFilters() {
     }
 
     // Category
-    if (state.category && !(p.category || '').toLowerCase().includes(state.category.toLowerCase())) {
+    if (state.category && p.category !== state.category) {
       return false;
     }
 
     // Stock
     if (state.inStockOnly && item.stock === 0) return false;
+
+    if (state.activity === 'new' && !isToday(item.first_seen_today_at)) return false;
+    if (state.activity === 'increased' && !isToday(item.discount_increase_today?.observed_at)) {
+      return false;
+    }
 
     return true;
   });
@@ -160,74 +221,122 @@ function applyFilters() {
 
 function renderStoreSelect() {
   const sel = document.getElementById('store-select');
-  sel.innerHTML = state.stores.length === 0
-    ? '<option value="">Geen winkels gevonden</option>'
-    : state.stores.map(s => {
-      // Show real name+city when available, fall back to store ID
-      const hasName = s.name && s.name.trim();
-      const label = hasName
-        ? `${s.name}${s.city ? ' — ' + s.city : ''}`
-        : `Winkel #${s.id}`;
-      const snaps = s.snapshot_count > 0 ? ` (${s.snapshot_count}×)` : '';
-      return `<option value="${s.id}" ${s.id === state.selectedStoreId ? 'selected' : ''}>
-          ${label}${snaps}
-        </option>`;
-    }).join('');
+  const starred = state.stores.filter(store => favouriteStores.has(store.id));
+  const other = state.stores.filter(store => !favouriteStores.has(store.id));
+  const options = [];
+  if (starred.length) {
+    options.push(new Option(`Favoriete winkels (${starred.length})`, FAVOURITE_STORES));
+  }
+  for (const store of [...starred, ...other]) {
+    const star = favouriteStores.has(store.id) ? '★ ' : '';
+    options.push(new Option(star + storeName(store), store.id));
+  }
+  sel.replaceChildren(...(options.length ? options : [new Option('Geen winkels gevonden', '')]));
+  sel.value = state.view ?? '';
+  sel.disabled = !options.length;
+
+  const button = document.getElementById('btn-favourite-store');
+  const store = state.stores.find(store => store.id === state.view);
+  const pressed = Boolean(store && favouriteStores.has(store.id));
+  button.disabled = !store;
+  button.setAttribute('aria-pressed', String(pressed));
+  const action = pressed ? 'Verwijder favoriete winkel' : 'Voeg toe aan favoriete winkels';
+  button.setAttribute('aria-label', store ? `${action}: ${storeName(store)}` : 'Favoriete winkel');
+  button.title = button.getAttribute('aria-label');
 }
 
 function renderCategorySelect() {
-  const categories = [...new Set(
-    state.bargains.map(b => b.product?.category).filter(Boolean)
-  )].sort();
+  const categories = new Set(state.bargains.map(b => b.product?.category).filter(Boolean));
+  if (state.category) categories.add(state.category);
 
   const sel = document.getElementById('category-select');
-  sel.innerHTML = '<option value="">Alle categorieën</option>' +
-    categories.map(c => `<option value="${c}" ${c === state.category ? 'selected' : ''}>${c}</option>`).join('');
+  sel.replaceChildren(new Option('Alle categorieën', ''), ...[...categories]
+    .sort((a, b) => a.localeCompare(b, 'nl'))
+    .map(category => new Option(category, category)));
+  sel.value = state.category;
 }
 
 function renderStats() {
   const items = state.filtered;
-  const count70 = items.filter(i => (i.markdown_percentage ?? 0) >= 70).length;
-  const count40 = items.filter(i => (i.markdown_percentage ?? 0) >= 40 && (i.markdown_percentage ?? 0) < 70).length;
-  const count25 = items.filter(i => (i.markdown_percentage ?? 0) >= 25 && (i.markdown_percentage ?? 0) < 40).length;
+  const current = items.filter(item => !item.historical);
+  const older = items.length - current.length;
+  const counts = { 25: 0, 40: 0, 70: 0 };
+  for (const item of current) {
+    const tier = discountTier(item.markdown_percentage);
+    if (tier !== 'other') counts[tier] += 1;
+  }
+  const countLabel = `${current.length} actuele deal${current.length !== 1 ? 's' : ''}`;
+  document.getElementById('stats-count').textContent = older
+    ? `${countLabel} · ${older} verouderd`
+    : countLabel;
 
-  document.getElementById('stats-count').textContent =
-    `${items.length} deal${items.length !== 1 ? 's' : ''} gevonden`;
+  document.getElementById('stats-pills').innerHTML = [70, 40, 25]
+    .filter(tier => counts[tier] > 0)
+    .map(tier => `<span class="stat-pill stat-pill-${tier}">${tier}%: ${counts[tier]}</span>`)
+    .join('');
+}
 
-  document.getElementById('stats-pills').innerHTML = [
-    count70 > 0 ? `<span class="stat-pill stat-pill-70">70%: ${count70}</span>` : '',
-    count40 > 0 ? `<span class="stat-pill stat-pill-40">40%: ${count40}</span>` : '',
-    count25 > 0 ? `<span class="stat-pill stat-pill-25">25%: ${count25}</span>` : '',
-  ].join('');
+function isStale(result) {
+  return Boolean(result?.fetchedAt && Date.now() - result.fetchedAt > result.interval * 120_000);
+}
+
+function isHistorical(result) {
+  return result?.tracked === false || isStale(result);
+}
+
+function statusForStore(store) {
+  const result = state.results.get(store.id);
+  const age = result?.fetchedAt ? timeAgo(result.fetchedAt) : '';
+  if (state.errors.has(store.id)) {
+    return age ? `Vernieuwen mislukt · laatst bijgewerkt ${age}` : 'Laden mislukt';
+  }
+  if (!result && state.pending.has(store.id)) return 'Laden…';
+  if (result?.tracked === false) return age ? `Niet gevolgd · laatst bijgewerkt ${age}` : 'Niet gevolgd';
+  if (!age) return 'Nog geen gegevens';
+  return isStale(result) ? `Verouderd · bijgewerkt ${age}` : `Bijgewerkt ${age}`;
 }
 
 function renderRefresh() {
   const dot = document.getElementById('refresh-dot');
   const label = document.getElementById('refresh-label');
-  if (!state.lastFetchedAt) { dot.className = 'refresh-dot'; label.textContent = '–'; return; }
-
-  const ageMs = Date.now() - state.lastFetchedAt;
-  if (ageMs < 60_000) {
-    dot.className = 'refresh-dot active';
-    label.textContent = 'Zojuist bijgewerkt';
-  } else if (ageMs < state.autoRefreshMs * 1.2) {
-    dot.className = 'refresh-dot active';
-    label.textContent = timeAgo(state.lastFetchedAt);
-  } else {
-    dot.className = 'refresh-dot stale';
-    label.textContent = timeAgo(state.lastFetchedAt);
+  const stores = visibleStores();
+  const comparing = state.view === FAVOURITE_STORES;
+  const needsAttention = store => state.errors.has(store.id) || isHistorical(state.results.get(store.id));
+  const status = document.getElementById('store-status');
+  status.hidden = !stores.length;
+  status.classList.toggle('store-status-mobile', !comparing && !stores.some(needsAttention));
+  const markup = stores.map(store => `
+    <p class="store-status-item${needsAttention(store) ? ' store-status-error' : ''}">
+      <strong>${escapeHtml(storeName(store))}</strong><span>${statusForStore(store)}</span>
+    </p>`).join('');
+  if (status.dataset.markup !== markup) {
+    status.innerHTML = markup;
+    status.dataset.markup = markup;
   }
+
+  const store = stores[0];
+  const ready = stores.some(store => state.results.get(store.id)?.fetchedAt);
+  const marker = stores.some(needsAttention) ? ' stale' : ready ? ' active' : '';
+  dot.className = 'refresh-dot' + marker;
+  const result = store && state.results.get(store.id);
+  label.textContent = comparing ? `${stores.length} winkels`
+    : store && needsAttention(store) ? 'Controleer winkelgegevens'
+    : result?.fetchedAt ? timeAgo(result.fetchedAt) : '–';
 }
 
 function buildCard(item) {
   const p = item.product;
   if (!p) return '';
 
+  const title = escapeHtml(p.title);
+  const store = state.view === FAVOURITE_STORES ? escapeHtml(storeName(item.store)) : '';
   const disc = item.markdown_percentage ?? 0;
   const tier = discountTier(disc);
-  const saving = (item.price_was && item.price_now)
+  const saving = (item.price_was != null && item.price_now != null)
     ? item.price_was - item.price_now : null;
   const isFav = favourites.has(item.product_id);
+  const firstSeen = item.first_seen_today_at;
+  const increase = item.discount_increase_today;
 
   // Expiry days remaining
   let expiryStr = '';
@@ -244,15 +353,13 @@ function buildCard(item) {
   const imgHtml = p.image_url
     ? `<img
         class="card-img"
-        src="${p.image_url}"
-        alt="${p.title.replace(/"/g, '&quot;')}"
+        src="${escapeHtml(p.image_url)}"
+        alt="${title}"
         loading="lazy"
         onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"
       />
       <div class="card-img-fallback" style="display:none"></div>`
     : `<div class="card-img-fallback"></div>`;
-
-  const animDelay = `animation-delay: ${(Math.random() * 0.15).toFixed(2)}s`;
 
   return `
   <article
@@ -260,9 +367,9 @@ function buildCard(item) {
     role="listitem"
     tabindex="0"
     data-product-id="${item.product_id}"
-    data-product-title="${p.title.replace(/"/g, '&quot;')}"
-    style="${animDelay}"
-    aria-label="${p.title} – ${formatDiscount(disc)} korting"
+    data-product-title="${title}"
+    data-store-id="${item.store.id}"
+    aria-label="${title} – ${formatDiscount(disc)} korting${store ? ` – ${store}` : ''}"
   >
     <div class="card-img-wrap">
       ${imgHtml}
@@ -270,15 +377,17 @@ function buildCard(item) {
       <button
         class="card-fav ${isFav ? 'active' : ''}"
         data-fav-id="${item.product_id}"
+        aria-pressed="${isFav}"
         aria-label="${isFav ? 'Verwijder uit favorieten' : 'Voeg toe aan favorieten'}"
         title="${isFav ? 'Favoriet verwijderen' : 'Als favoriet markeren'}"
       >★</button>
     </div>
 
     <div class="card-body">
-      <div class="card-category">${p.category || '–'}</div>
-      <h3 class="card-title">${p.title}</h3>
-      <div class="card-brand">${p.brand || '–'}</div>
+      <div class="card-category">${escapeHtml(p.category || '–')}</div>
+      <h3 class="card-title">${title}</h3>
+      <div class="card-brand">${escapeHtml(p.brand || '–')}</div>
+      ${store ? `<p class="card-store">${store}${item.historical ? ' · Verouderd' : ''}</p>` : ''}
 
       <div class="card-prices">
         <span class="price-now">${formatEuro(item.price_now)}</span>
@@ -287,13 +396,21 @@ function buildCard(item) {
       </div>
 
       <div class="card-footer">
-        <span class="card-unit">${p.sales_unit_size || ''}</span>
+        <span class="card-unit">${escapeHtml(p.sales_unit_size || '')}</span>
         <span class="stock-badge ${stockClass(item.stock)}">
           ${stockLabel(item.stock)}
         </span>
       </div>
 
       ${expiryStr ? `<div class="expiry-tag">${expiryStr}</div>` : ''}
+      ${isToday(firstSeen)
+        ? `<p class="card-activity">Nieuw gezien om ${storeTime.format(Date.parse(firstSeen))}</p>`
+        : ''}
+      ${isToday(increase?.observed_at) ? `<p class="card-activity">
+        Korting ${changePercentage.format(increase.from_percentage)}%
+        → ${changePercentage.format(increase.to_percentage)}%
+        om ${storeTime.format(Date.parse(increase.observed_at))}
+      </p>` : ''}
     </div>
   </article>`;
 }
@@ -310,25 +427,36 @@ function renderCards() {
   }
 
   if (state.stores.length === 0) {
-    msg.innerHTML = `
-      <div class="empty-icon">🏪</div>
-      <p>Geen winkels gevonden.</p>
-      <p style="font-size:12px;margin-top:8px">
-        Voer eerst een collectie uit:<br>
-        <code style="background:var(--card);padding:4px 8px;border-radius:4px;font-size:11px">
-          python scripts/collect_once.py --store-id 2301
-        </code>
-      </p>`;
+    msg.textContent = state.storesError
+      ? 'Winkels laden mislukt. Probeer opnieuw met Vernieuwen.'
+      : 'Geen winkels gevonden. Voer eerst een collectie uit voor een ingestelde winkel.';
     msg.classList.remove('hidden');
     grid.innerHTML = '';
     return;
   }
 
   if (state.filtered.length === 0) {
-    const hasFilters = state.search || state.minDiscount > 0 || state.category;
-    msg.innerHTML = hasFilters
-      ? `<div class="empty-icon">🔍</div><p>Geen deals gevonden voor deze filters.</p>`
-      : `<div class="empty-icon">🎉</div><p>Momenteel geen Laatste Kans deals voor deze winkel.</p>`;
+    const stores = visibleStores();
+    const available = stores.some(store => state.results.get(store.id)?.fetchedAt);
+    if (!available) {
+      msg.textContent = stores.some(store => state.errors.has(store.id))
+        ? 'Geen deals geladen. Probeer opnieuw met Vernieuwen.'
+        : 'Voor deze selectie zijn nog geen winkelgegevens beschikbaar.';
+    } else if (state.activity) {
+      const comparable = stores.some(store => {
+        const result = state.results.get(store.id);
+        return result?.todayComparable && isToday(result.fetchedAt);
+      });
+      msg.textContent = comparable
+        ? 'Geen deals met deze wijziging voor deze filters.'
+        : 'Nog niet genoeg metingen van vandaag om wijzigingen te vergelijken.';
+    } else {
+      const hasFilters = state.search || state.minDiscount || state.category || state.favoritesOnly
+        || state.bargains.length;
+      msg.textContent = hasFilters
+        ? 'Geen deals gevonden voor deze filters.'
+        : 'Geen Laatste Kans-deals in de laatst opgehaalde winkelgegevens.';
+    }
     msg.classList.remove('hidden');
     grid.innerHTML = '';
     return;
@@ -340,12 +468,15 @@ function renderCards() {
 
 // ═══════════════════════════════════ HISTORY PANEL ═══════════════════════════
 
-function openHistoryPanel(productId, productTitle) {
+function openHistoryPanel(productId, productTitle, storeId) {
   const panel = document.getElementById('history-panel');
   const overlay = document.getElementById('overlay');
+  const store = state.stores.find(store => store.id === storeId);
+  const label = store ? `${storeName(store)} · ` : '';
+  const request = ++state.historyRequest;
 
   document.getElementById('history-title').textContent = productTitle;
-  document.getElementById('history-subtitle').textContent = 'Laden…';
+  document.getElementById('history-subtitle').textContent = label + 'Laden…';
   document.getElementById('history-current').innerHTML = '';
   document.getElementById('history-table-body').innerHTML = '';
 
@@ -359,14 +490,19 @@ function openHistoryPanel(productId, productTitle) {
   overlay.classList.add('show');
   document.body.classList.add('panel-open');
 
-  API.getHistory(productId, state.selectedStoreId)
-    .then(data => renderHistoryPanel(data))
+  API.getHistory(productId, storeId)
+    .then(data => {
+      if (request === state.historyRequest) renderHistoryPanel(data, label);
+    })
     .catch(err => {
-      document.getElementById('history-subtitle').textContent = `Fout: ${err.message}`;
+      if (request === state.historyRequest) {
+        document.getElementById('history-subtitle').textContent = `${label}Fout: ${err.message}`;
+      }
     });
 }
 
 function closeHistoryPanel() {
+  state.historyRequest += 1;
   const panel = document.getElementById('history-panel');
   panel.classList.remove('open');
   panel.setAttribute('aria-hidden', 'true');
@@ -374,12 +510,12 @@ function closeHistoryPanel() {
   document.body.classList.remove('panel-open');
 }
 
-function renderHistoryPanel(data) {
+function renderHistoryPanel(data, storeLabel) {
   const { product, entries } = data;
 
   // Subtitle
   document.getElementById('history-subtitle').textContent =
-    `${product.brand} · ${product.sales_unit_size} · ${entries.length} meetpunt${entries.length !== 1 ? 'en' : ''}`;
+    `${storeLabel}${[product.brand, product.sales_unit_size].filter(Boolean).join(' · ')} · ${entries.length} meetpunt${entries.length !== 1 ? 'en' : ''}`;
 
   // Current stats (latest entry)
   const latest = entries[entries.length - 1];
@@ -388,7 +524,7 @@ function renderHistoryPanel(data) {
       : (latest.markdown_percentage ?? 0) >= 40 ? 'orange' : 'green';
     document.getElementById('history-current').innerHTML = `
       <div class="history-stat">
-        <div class="history-stat-label">Huidige prijs</div>
+        <div class="history-stat-label">Laatste gemeten prijs</div>
         <div class="history-stat-value">${formatEuro(latest.price_now)}</div>
       </div>
       <div class="history-stat">
@@ -410,7 +546,7 @@ function renderHistoryPanel(data) {
   const gridColor = 'rgba(255,255,255,0.05)';
   const textColor = '#94a3b8';
 
-  state.historyChart = new Chart(document.getElementById('history-chart'), {
+  if (typeof Chart !== 'undefined') state.historyChart = new Chart(document.getElementById('history-chart'), {
     type: 'line',
     data: {
       labels,
@@ -504,44 +640,70 @@ function renderHistoryPanel(data) {
 async function loadStores() {
   try {
     state.stores = await API.getStores();
-    if (state.stores.length > 0 && !state.selectedStoreId) {
-      state.selectedStoreId = state.stores[0].id;
+    state.storesError = false;
+    const saved = state.view ?? readPreference(VIEW_KEY);
+    if (saved === FAVOURITE_STORES && state.stores.some(store => favouriteStores.has(store.id))) {
+      state.view = saved;
+    } else {
+      state.view = state.stores.find(store => store.id === saved)?.id ?? state.stores[0]?.id ?? null;
     }
-    renderStoreSelect();
   } catch (err) {
-    console.error('loadStores:', err);
+    state.storesError = true;
   }
+  renderStoreSelect();
 }
 
-async function loadBargains() {
-  if (!state.selectedStoreId) {
-    state.loading = false;
-    renderCards();
-    return;
-  }
-
-  state.loading = true;
+function renderDeals() {
+  state.activityDay = storeDate.format(Date.now());
+  applyFilters();
   renderCards();
+  renderStats();
+}
 
-  const btn = document.getElementById('btn-refresh');
-  btn.classList.add('spinning');
-
-  try {
-    // Always fetch all stock levels — filter client-side
-    state.bargains = await API.getBargains(state.selectedStoreId, { inStock: false });
-    state.lastFetchedAt = Date.now();
-    renderCategorySelect();
-  } catch (err) {
-    console.error('loadBargains:', err);
-    state.bargains = [];
-  } finally {
-    state.loading = false;
-    btn.classList.remove('spinning');
-    applyFilters();
-    renderCards();
-    renderStats();
-    renderRefresh();
+function renderView() {
+  const stores = visibleStores();
+  const pending = stores.some(store => state.pending.has(store.id));
+  state.loading = pending && !stores.some(store => state.results.has(store.id));
+  state.bargains = stores.flatMap(store => {
+    const result = state.results.get(store.id);
+    const historical = isHistorical(result);
+    return (result?.bargains ?? []).map(item => ({ ...item, store, historical }));
+  });
+  if (state.view === FAVOURITE_STORES) {
+    state.bargains.sort((a, b) => Number(a.historical) - Number(b.historical)
+      || (b.markdown_percentage ?? -1) - (a.markdown_percentage ?? -1));
   }
+  document.getElementById('btn-refresh').classList.toggle('spinning', pending);
+  renderCategorySelect();
+  renderDeals();
+  renderRefresh();
+}
+
+function loadStoreBargains(storeId, supersede = false) {
+  if (!supersede && state.pending.has(storeId)) return state.pending.get(storeId);
+  // Every result belongs to one store. A request started before a snapshot
+  // event must not overwrite the newer response.
+  const request = API.getBargains(storeId).then(result => {
+    if (state.pending.get(storeId) !== request) return false;
+    state.results.set(storeId, result);
+    state.errors.delete(storeId);
+    return true;
+  }).catch(() => {
+    if (state.pending.get(storeId) === request) state.errors.add(storeId);
+    return false;
+  }).finally(() => {
+    if (state.pending.get(storeId) !== request) return;
+    state.pending.delete(storeId);
+    if (visibleStores().some(store => store.id === storeId)) renderView();
+  });
+  state.pending.set(storeId, request);
+  return request;
+}
+
+function loadBargains() {
+  const requests = visibleStores().map(store => loadStoreBargains(store.id));
+  renderView();
+  return Promise.all(requests);
 }
 
 // ═══════════════════════════════════ AUTO REFRESH ════════════════════════════
@@ -552,10 +714,12 @@ async function loadBargains() {
  * is cancelled until the next disconnect.
  */
 function scheduleAutoRefresh() {
-  if (state.autoRefreshTimer) clearTimeout(state.autoRefreshTimer);
+  cancelAutoRefresh();
+  if (state.sseConnected) return;
   state.autoRefreshTimer = setTimeout(async () => {
+    if (!state.stores.length) await loadStores();
     await loadBargains();
-    if (!state.sseConnected) scheduleAutoRefresh();  // only reschedule if still offline
+    scheduleAutoRefresh();
   }, state.autoRefreshMs);
 }
 
@@ -566,8 +730,14 @@ function cancelAutoRefresh() {
   }
 }
 
-// Update the "X min ago" label every 30 seconds
-setInterval(renderRefresh, 30_000);
+setInterval(() => {
+  if (state.bargains.some(item => item.historical !== isHistorical(state.results.get(item.store.id)))) {
+    renderView();
+  } else {
+    if (state.activityDay !== storeDate.format(Date.now())) renderDeals();
+    renderRefresh();
+  }
+}, 30_000);
 
 // ═══════════════════════════════════ SSE ═════════════════════════════════════
 
@@ -578,7 +748,8 @@ function showToast(message) {
 
   const toast = document.createElement('div');
   toast.className = 'toast';
-  toast.innerHTML = `<span class="toast-dot"></span><span>${message}</span>`;
+  toast.innerHTML = '<span class="toast-dot"></span><span></span>';
+  toast.lastElementChild.textContent = message;
   container.appendChild(toast);
 
   const remove = () => {
@@ -625,33 +796,40 @@ function startSSE() {
   const es = new EventSource('/api/events');
   state.sseSource = es;
 
-  es.addEventListener('open', () => {
+  let reconnecting = false;
+  es.addEventListener('open', async () => {
     setSseStatus('connected');
-    // SSE is live — cancel the polling fallback
     cancelAutoRefresh();
-  });
-
-  es.addEventListener('snapshot_ready', (e) => {
-    try {
-      const data = JSON.parse(e.data);
-      // Only re-fetch if this snapshot is for the store we're currently viewing
-      if (data.store_id === state.selectedStoreId) {
-        loadBargains().then(() => {
-          showToast(`✓ Bijgewerkt — ${data.item_count} deal${data.item_count !== 1 ? 's' : ''}`);
-        });
-      } else {
-        // Different store: just update the store list (snapshot_count changes)
-        loadStores();
-      }
-    } catch (err) {
-      console.warn('SSE parse error:', err);
+    if (reconnecting) {
+      await loadStores();
+      await loadBargains();
+      reconnecting = false;
     }
   });
 
-  // 'ping' events are keepalive — no action needed
-  es.addEventListener('ping', () => { });
+  es.addEventListener('snapshot_ready', async e => {
+    let data;
+    try {
+      data = JSON.parse(e.data);
+    } catch (err) {
+      console.warn('SSE parse error:', err);
+      return;
+    }
+    if (!state.stores.some(store => store.id === data.store_id)) await loadStores();
+    const store = visibleStores().find(store => store.id === data.store_id);
+    if (store) {
+      if (await loadStoreBargains(store.id, true) && visibleStores().some(s => s.id === store.id)) {
+        showToast(`${storeName(store)} bijgewerkt`);
+      }
+    } else {
+      state.results.delete(data.store_id);
+      state.pending.delete(data.store_id);
+      state.errors.delete(data.store_id);
+    }
+  });
 
   es.addEventListener('error', () => {
+    reconnecting = true;
     setSseStatus('reconnecting');
     // EventSource will attempt automatic reconnection;
     // start polling in the meantime so we're not stuck waiting
@@ -660,26 +838,37 @@ function startSSE() {
 }
 
 // Update the favourites chip label and active state
-function _updateFavChip() {
+function updateFavChip() {
   const btn = document.getElementById('chip-fav');
   if (!btn) return;
   const count = favourites.count();
-  btn.textContent = count > 0 ? `★ Favorieten (${count})` : '★ Favorieten';
-  btn.setAttribute('aria-pressed', state.favoritesOnly ? 'true' : 'false');
+  btn.textContent = count > 0 ? `★ Favoriete producten (${count})` : '★ Favoriete producten';
+  btn.setAttribute('aria-pressed', String(state.favoritesOnly));
+  btn.classList.toggle('active', state.favoritesOnly);
 }
 
 // ═══════════════════════════════════ EVENTS ══════════════════════════════════
 
 function wireEvents() {
-  // Store selector
   document.getElementById('store-select').addEventListener('change', e => {
-    state.selectedStoreId = parseInt(e.target.value, 10) || null;
+    const value = e.target.value;
+    state.view = value === FAVOURITE_STORES ? value : Number(value);
+    writePreference(VIEW_KEY, state.view);
+    closeHistoryPanel();
+    renderStoreSelect();
     loadBargains().then(scheduleAutoRefresh);
   });
 
-  // Manual refresh
-  document.getElementById('btn-refresh').addEventListener('click', () => {
-    loadBargains().then(scheduleAutoRefresh);
+  document.getElementById('btn-favourite-store').addEventListener('click', () => {
+    if (!Number.isSafeInteger(state.view)) return;
+    favouriteStores.toggle(state.view);
+    renderStoreSelect();
+  });
+
+  document.getElementById('btn-refresh').addEventListener('click', async () => {
+    await loadStores();
+    await loadBargains();
+    scheduleAutoRefresh();
   });
 
   // Search
@@ -688,83 +877,61 @@ function wireEvents() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       state.search = e.target.value.trim();
-      applyFilters();
-      renderCards();
-      renderStats();
+      renderDeals();
     }, 150);
   });
 
-  // Discount chips (and favourites chip)
-  document.querySelectorAll('.chip[data-discount]').forEach(chip => {
+  const discountChips = document.querySelectorAll('.chip[data-discount]');
+  discountChips.forEach(chip => {
     chip.addEventListener('click', () => {
-      document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
-      chip.classList.add('active');
-      state.minDiscount = parseInt(chip.dataset.discount, 10) || 0;
-      state.favoritesOnly = false;
-      _updateFavChip();
-      applyFilters();
-      renderCards();
-      renderStats();
+      discountChips.forEach(button => button.classList.toggle('active', button === chip));
+      state.minDiscount = Number(chip.dataset.discount);
+      renderDeals();
     });
   });
 
-  // Favourites chip — independent of discount chips
-  const favChip = document.getElementById('chip-fav');
-  if (favChip) {
-    favChip.addEventListener('click', () => {
-      state.favoritesOnly = !state.favoritesOnly;
-      favChip.classList.toggle('active', state.favoritesOnly);
-      // Deactivate discount chips when entering fav-only mode
-      if (state.favoritesOnly) {
-        document.querySelectorAll('.chip[data-discount]').forEach(c => c.classList.remove('active'));
-      } else {
-        document.getElementById('chip-all').classList.add('active');
-      }
-      _updateFavChip();
-      applyFilters();
-      renderCards();
-      renderStats();
-    });
-    _updateFavChip(); // Set initial count
-  }
+  document.getElementById('chip-fav').addEventListener('click', () => {
+    state.favoritesOnly = !state.favoritesOnly;
+    updateFavChip();
+    renderDeals();
+  });
+  updateFavChip();
 
   // Category
   document.getElementById('category-select').addEventListener('change', e => {
     state.category = e.target.value;
-    applyFilters();
-    renderCards();
-    renderStats();
+    renderDeals();
+  });
+
+  document.getElementById('activity-select').addEventListener('change', e => {
+    state.activity = e.target.value;
+    renderDeals();
   });
 
   // Stock toggle
   document.getElementById('in-stock-toggle').addEventListener('change', e => {
     state.inStockOnly = e.target.checked;
-    applyFilters();
-    renderCards();
-    renderStats();
+    renderDeals();
   });
 
-  // Card clicks (event delegation)
-  document.getElementById('card-grid').addEventListener('click', e => {
-    // Favourite star button — toggle without opening history panel
+  const grid = document.getElementById('card-grid');
+  grid.addEventListener('click', e => {
     const favBtn = e.target.closest('.card-fav');
     if (favBtn) {
-      e.stopPropagation();
-      const productId = parseInt(favBtn.dataset.favId, 10);
+      const productId = Number(favBtn.dataset.favId);
       favourites.toggle(productId);
-      // Update the button in place without re-rendering everything
-      const isNowFav = favourites.has(productId);
-      favBtn.classList.toggle('active', isNowFav);
-      favBtn.setAttribute('aria-label', isNowFav ? 'Verwijder uit favorieten' : 'Voeg toe aan favorieten');
-      favBtn.title = isNowFav ? 'Favoriet verwijderen' : 'Als favoriet markeren';
-      // If in favourites-only mode, remove the card immediately
-      if (state.favoritesOnly && !isNowFav) {
-        favBtn.closest('.card').remove();
-        state.filtered = state.filtered.filter(i => i.product_id !== productId);
-        renderStats();
+      updateFavChip();
+      if (state.favoritesOnly) {
+        renderDeals();
+      } else {
+        const pressed = favourites.has(productId);
+        for (const button of grid.querySelectorAll(`[data-fav-id="${productId}"]`)) {
+          button.classList.toggle('active', pressed);
+          button.setAttribute('aria-pressed', String(pressed));
+          button.setAttribute('aria-label', pressed ? 'Verwijder uit favorieten' : 'Voeg toe aan favorieten');
+          button.title = pressed ? 'Favoriet verwijderen' : 'Als favoriet markeren';
+        }
       }
-      // Update favourites chip count
-      _updateFavChip();
       return;
     }
 
@@ -773,13 +940,14 @@ function wireEvents() {
     openHistoryPanel(
       parseInt(card.dataset.productId, 10),
       card.dataset.productTitle,
+      Number(card.dataset.storeId),
     );
   });
 
-  document.getElementById('card-grid').addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      const card = e.target.closest('.card');
-      if (card) { e.preventDefault(); card.click(); }
+  grid.addEventListener('keydown', e => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.card')) {
+      e.preventDefault();
+      e.target.click();
     }
   });
 
